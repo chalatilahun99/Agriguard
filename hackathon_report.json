@@ -1,0 +1,63 @@
+{
+  "total_records": 10,
+  "total_outbreak_flags": 1,
+  "total_irrigation_liters": 0,
+  "image_check": "No image given.",
+  "top_priorities": [
+    {
+      "symptom": "berry_disease",
+      "records": 1,
+      "avg_severity": 4.0,
+      "avg_ewma": 3.81,
+      "outbreaks": 0,
+      "total_irr_liters": 0,
+      "avg_urgency": 5.11,
+      "domain": "Fungal disease",
+      "intervention": "Remove infected berries, avoid overhead watering, clean tools."
+    },
+    {
+      "symptom": "leaf_rust",
+      "records": 3,
+      "avg_severity": 3.33,
+      "avg_ewma": 2.46,
+      "outbreaks": 1,
+      "total_irr_liters": 0,
+      "avg_urgency": 3.95,
+      "domain": "Fungal disease",
+      "intervention": "Prune dense canopy, isolate hot-spot rows and log spread."
+    },
+    {
+      "symptom": "water_stress",
+      "records": 3,
+      "avg_severity": 3.67,
+      "avg_ewma": 3.0,
+      "outbreaks": 0,
+      "total_irr_liters": 0,
+      "avg_urgency": 3.0,
+      "domain": "Soil moisture",
+      "intervention": "Irrigate the root zone and mulch bare soil."
+    },
+    {
+      "symptom": "stem_borer",
+      "records": 1,
+      "avg_severity": 3.0,
+      "avg_ewma": 2.0,
+      "outbreaks": 0,
+      "total_irr_liters": 0,
+      "avg_urgency": 2.0,
+      "domain": "Pest",
+      "intervention": "Remove infested stalks and check neighbouring rows."
+    },
+    {
+      "symptom": "healthy",
+      "records": 2,
+      "avg_severity": 1.0,
+      "avg_ewma": 1.0,
+      "outbreaks": 0,
+      "total_irr_liters": 0,
+      "avg_urgency": 0.0,
+      "domain": "Baseline",
+      "intervention": "Keep scouting regularly."
+    }
+  ]
+}
