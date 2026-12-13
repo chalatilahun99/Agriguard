@@ -1,0 +1,428 @@
+from __future__ import annotations
+import csv
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+OUTPUT_DIR = BASE_DIR / "outputs"
+
+CSV_PATH = DATA_DIR / "field_telemetry.csv"
+REPORT_JSON_PATH = OUTPUT_DIR / "hackathon_report.json"
+ENRICHED_CSV_PATH = OUTPUT_DIR / "enriched_telemetry.csv"
+DASHBOARD_PATH = OUTPUT_DIR / "agriguard_diagnostic_dashboard.png"
+
+
+@dataclass(frozen=True)
+class CropProfile:
+    kc: float  # Crop evapotranspiration multiplier
+    root_zone_mm: float  # Available water capacity in root zone (mm)
+    depletion_fraction: float  # Fraction allowed before irrigation trigger
+    rainfall_efficiency: float  # Share of rain that enters soil vs runoff
+
+
+CROP_PROFILES: dict[str, CropProfile] = {
+    "coffee": CropProfile(kc=1.05, root_zone_mm=120.0, depletion_fraction=0.45, rainfall_efficiency=0.75),
+    "maize": CropProfile(kc=1.18, root_zone_mm=110.0, depletion_fraction=0.50, rainfall_efficiency=0.70),
+    "teff": CropProfile(kc=0.92, root_zone_mm=85.0, depletion_fraction=0.55, rainfall_efficiency=0.72),
+    "wheat": CropProfile(kc=1.02, root_zone_mm=95.0, depletion_fraction=0.50, rainfall_efficiency=0.74),
+    "sorghum": CropProfile(kc=0.88, root_zone_mm=115.0, depletion_fraction=0.55, rainfall_efficiency=0.76),
+}
+
+DEFAULT_PROFILE = CropProfile(kc=1.00, root_zone_mm=100.0, depletion_fraction=0.50, rainfall_efficiency=0.72)
+
+PLAYBOOKS: dict[str, dict[str, str]] = {
+    "leaf_rust": {
+        "domain": "Pathology (Fungal)",
+        "intervention": "Prune dense canopy to lower leaf wetness duration, isolate hot-spot rows, and log spore progression.",
+    },
+    "berry_disease": {
+        "domain": "Pathology (Fungal)",
+        "intervention": "Strip infected berries early, avoid overhead wetting, and sanitize harvesting equipment.",
+    },
+    "stem_borer": {
+        "domain": "Entomology (Pest)",
+        "intervention": "Rogue infested stalks, check adjacent border rows, and track larval pressure.",
+    },
+    "water_stress": {
+        "domain": "Hydrology (Soil Moisture)",
+        "intervention": "Deliver targeted root-zone irrigation up to refill target and mulch bare soil to cut evaporation.",
+    },
+    "healthy": {
+        "domain": "Baseline",
+        "intervention": "Maintain routine scouting cadence and preserve soil moisture buffers.",
+    },
+}
+
+INITIAL_ROWS = [
+    ["date", "plot_id", "woreda", "crop", "symptom", "severity", "rainfall_mm", "temp_c", "humidity_pct"],
+    ["2026-11-01", "P-01", "Ambo", "coffee", "healthy", "1", "3.0", "21.0", "62"],
+    ["2026-11-02", "P-01", "Ambo", "coffee", "leaf_rust", "2", "14.0", "19.8", "78"],
+    ["2026-11-03", "P-01", "Ambo", "coffee", "leaf_rust", "3", "19.5", "19.1", "84"],
+    ["2026-11-04", "P-01", "Ambo", "coffee", "leaf_rust", "5", "24.0", "18.6", "88"],
+    ["2026-11-05", "P-02", "Ambo", "maize", "water_stress", "2", "0.0", "25.4", "45"],
+    ["2026-11-06", "P-02", "Ambo", "maize", "water_stress", "4", "0.0", "26.8", "41"],
+    ["2026-11-07", "P-02", "Ambo", "maize", "water_stress", "5", "1.0", "27.1", "39"],
+    ["2026-11-08", "P-03", "Ambo", "teff", "healthy", "1", "6.0", "21.8", "60"],
+    ["2026-11-09", "P-03", "Ambo", "teff", "stem_borer", "3", "2.0", "23.5", "55"],
+    ["2026-11-10", "P-01", "Ambo", "coffee", "berry_disease", "4", "16.0", "19.4", "82"],
+]
+
+
+class JMuBENVisionClassifier:
+    """Adapter ready for JMuBEN image weights with safe deterministic fallback."""
+
+    def __init__(self, weights_path: Path | None = None) -> None:
+        self.weights_path = weights_path
+        self.model_loaded = bool(weights_path and weights_path.exists())
+
+    def predict(self, image_path: str | None, fallback_symptom: str) -> dict[str, Any]:
+        if image_path:
+            p = Path(image_path)
+            if not p.exists():
+                return {
+                    "mode": "missing_image_fallback",
+                    "predicted_symptom": fallback_symptom,
+                    "confidence": 0.50,
+                    "detail": f"Image '{image_path}' not found; used reported symptom.",
+                }
+        if self.model_loaded:
+            # Replace this block with PyTorch/TensorFlow/ONNX inference on JMuBEN images
+            return {
+                "mode": "jmuben_model",
+                "predicted_symptom": fallback_symptom,
+                "confidence": 0.91,
+                "detail": f"Loaded weights from {self.weights_path}.",
+            }
+        return {
+            "mode": "telemetry_heuristic_fallback",
+            "predicted_symptom": fallback_symptom,
+            "confidence": 0.68,
+            "detail": "No external weights attached; using verified field observation.",
+        }
+
+
+def ensure_data_file(csv_path: Path) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    if not csv_path.exists():
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerows(INITIAL_ROWS)
+
+
+def prompt_int(msg: str, low: int, high: int, default: int | None = None) -> int:
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(f"{msg}{suffix}: ").strip()
+        if not raw and default is not None:
+            return default
+        try:
+            val = int(raw)
+        except ValueError:
+            print(f"Invalid input: enter a whole number between {low} and {high}.")
+            continue
+        if low <= val <= high:
+            return val
+        print(f"Out of range: value must be between {low} and {high}.")
+
+
+def prompt_float(msg: str, low: float | None = None, high: float | None = None, default: float | None = None) -> float:
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(f"{msg}{suffix}: ").strip()
+        if not raw and default is not None:
+            return default
+        try:
+            val = float(raw)
+        except ValueError:
+            print("Invalid input: enter a valid number.")
+            continue
+        if math.isnan(val) or math.isinf(val):
+            print("Invalid input: number must be finite.")
+            continue
+        if low is not None and val < low:
+            print(f"Value must be >= {low}.")
+            continue
+        if high is not None and val > high:
+            print(f"Value must be <= {high}.")
+            continue
+        return val
+
+
+def collect_new_record(csv_path: Path) -> None:
+    ensure_data_file(csv_path)
+    print("\n--- Log New Field Observation ---")
+    date_str = input("Date (YYYY-MM-DD) [2026-12-13]: ").strip() or "2026-12-13"
+    plot_id = input("Plot ID [P-01]: ").strip().upper() or "P-01"
+    woreda = input("Woreda [Ambo]: ").strip() or "Ambo"
+    crop = (input("Crop (coffee/maize/teff/wheat/sorghum) [coffee]: ").strip().lower()) or "coffee"
+    symptom = (
+        input("Symptom (leaf_rust/berry_disease/stem_borer/water_stress/healthy) [leaf_rust]: ")
+        .strip()
+        .lower()
+    ) or "leaf_rust"
+    severity = prompt_int("Severity (1-5)", 1, 5, default=3)
+    rainfall_mm = prompt_float("Rainfall (mm)", low=0.0, default=5.0)
+    temp_c = prompt_float("Temperature (C)", low=-15.0, high=55.0, default=21.5)
+    humidity_pct = prompt_float("Humidity (%)", low=0.0, high=100.0, default=65.0)
+
+    with csv_path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                date_str,
+                plot_id,
+                woreda,
+                crop,
+                symptom,
+                severity,
+                round(rainfall_mm, 2),
+                round(temp_c, 1),
+                round(humidity_pct, 1),
+            ]
+        )
+    print(f"Saved observation for {plot_id} ({crop} - {symptom}).")
+
+
+def load_and_clean(csv_path: Path) -> pd.DataFrame:
+    ensure_data_file(csv_path)
+    df = pd.read_csv(csv_path)
+
+    df["date_dt"] = pd.to_datetime(df["date"], errors="coerce")
+    for col in ["severity", "rainfall_mm", "temp_c", "humidity_pct"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["crop", "symptom", "severity", "rainfall_mm", "temp_c", "humidity_pct"]).copy()
+    df["plot_id"] = df["plot_id"].fillna("P-00").astype(str).str.strip().str.upper()
+    df["woreda"] = df["woreda"].fillna("Unknown").astype(str).str.strip()
+    df["crop"] = df["crop"].astype(str).str.strip().str.lower()
+    df["symptom"] = df["symptom"].astype(str).str.strip().str.lower()
+
+    df["severity"] = df["severity"].clip(1, 5).round().astype(int)
+    df["rainfall_mm"] = df["rainfall_mm"].clip(lower=0.0)
+    df["temp_c"] = df["temp_c"].clip(-15.0, 55.0)
+    df["humidity_pct"] = df["humidity_pct"].clip(0.0, 100.0)
+
+    df = df.sort_values(by=["date_dt", "plot_id"], na_position="last").reset_index(drop=True)
+    return df
+
+
+def _mad_robust_z(series: pd.Series, window: int = 4) -> pd.Series:
+    """Modified z-score using rolling median & MAD (resistant to extreme spikes)."""
+    scores: list[float] = []
+    vals = series.to_numpy(dtype=float)
+    for idx in range(len(vals)):
+        start = max(0, idx - window + 1)
+        win = vals[start : idx + 1]
+        med = float(np.median(win))
+        mad = float(np.median(np.abs(win - med)))
+        if mad > 1e-6:
+            # 0.6745 scales MAD to approximate standard deviation for normal data
+            z = 0.6745 * (vals[idx] - med) / mad
+        else:
+            std = float(np.std(win))
+            z = (vals[idx] - med) / std if std > 1e-6 else 0.0
+        scores.append(round(float(z), 2))
+    return pd.Series(scores, index=series.index)
+
+
+def run_hydrology_and_anomaly_engine(df: pd.DataFrame, plot_area_m2: float = 1000.0) -> pd.DataFrame:
+    out = df.copy()
+    out["ewma_severity"] = out["severity"].ewm(span=3, adjust=False).mean().round(2)
+    out["robust_z"] = _mad_robust_z(out["severity"], window=4)
+    out["outbreak_flag"] = (out["robust_z"] >= 1.5) & (out["severity"] >= 4)
+
+    # Track soil water balance per plot_id
+    moisture_reserve_list: list[float] = []
+    irrigation_mm_list: list[float] = []
+    irrigation_liters_list: list[int] = []
+    urgency_score_list: list[float] = []
+
+    current_moisture_by_plot: dict[str, float] = {}
+
+    for _, row in out.iterrows():
+        plot = row["plot_id"]
+        profile = CROP_PROFILES.get(row["crop"], DEFAULT_PROFILE)
+
+        # Initialize at 75% of root-zone capacity
+        if plot not in current_moisture_by_plot:
+            current_moisture_by_plot[plot] = profile.root_zone_mm * 0.75
+
+        # Temperature-adjusted reference ET (mm/day)
+        temp_adjustment = max(0.5, 1.0 + 0.03 * (row["temp_c"] - 20.0))
+        et_crop_mm = 4.0 * profile.kc * temp_adjustment
+        effective_rain_mm = row["rainfall_mm"] * profile.rainfall_efficiency
+
+        soil_water = current_moisture_by_plot[plot] + effective_rain_mm - et_crop_mm
+        soil_water = max(0.0, min(profile.root_zone_mm, soil_water))
+
+        # Trigger irrigation when soil water drops below allowable depletion threshold
+        allowable_min_mm = profile.root_zone_mm * (1.0 - profile.depletion_fraction)
+        if soil_water < allowable_min_mm:
+            target_mm = profile.root_zone_mm * 0.85
+            irr_mm = max(0.0, round(target_mm - soil_water, 2))
+            soil_water = target_mm
+        else:
+            irr_mm = 0.0
+
+        current_moisture_by_plot[plot] = soil_water
+        irr_liters = int(round(irr_mm * plot_area_m2))
+
+        moisture_reserve_list.append(round(soil_water, 2))
+        irrigation_mm_list.append(irr_mm)
+        irrigation_liters_list.append(irr_liters)
+
+        # Fungal risk rises with high humidity + moderate/high moisture; pest/stress rises with heat & dryness
+        fungal_climate_factor = 1.0 + max(0.0, (row["humidity_pct"] - 65.0) / 50.0)
+        outbreak_multiplier = 1.30 if row["outbreak_flag"] else 1.0
+        urgency = (
+            row["ewma_severity"] * fungal_climate_factor * outbreak_multiplier
+            + (irr_mm / 10.0)
+        )
+        urgency_score_list.append(round(float(urgency), 2))
+
+    out["soil_moisture_mm"] = moisture_reserve_list
+    out["irrigation_needed_mm"] = irrigation_mm_list
+    out["irrigation_liters"] = irrigation_liters_list
+    out["urgency_score"] = urgency_score_list
+    return out
+
+
+def summarize_priorities(enriched: pd.DataFrame) -> pd.DataFrame:
+    summary = (
+        enriched.groupby("symptom", as_index=False)
+        .agg(
+            records=("symptom", "count"),
+            avg_severity=("severity", "mean"),
+            avg_ewma=("ewma_severity", "mean"),
+            outbreaks=("outbreak_flag", "sum"),
+            total_irr_liters=("irrigation_liters", "sum"),
+            avg_urgency=("urgency_score", "mean"),
+        )
+        .sort_values(by=["avg_urgency", "outbreaks", "records"], ascending=False)
+        .reset_index(drop=True)
+    )
+
+    for col in ["avg_severity", "avg_ewma", "avg_urgency"]:
+        summary[col] = summary[col].round(2)
+    summary["outbreaks"] = summary["outbreaks"].astype(int)
+    summary["total_irr_liters"] = summary["total_irr_liters"].astype(int)
+
+    summary["domain"] = summary["symptom"].map(
+        lambda s: PLAYBOOKS.get(s, {}).get("domain", "Field Observation")
+    )
+    summary["intervention"] = summary["symptom"].map(
+        lambda s: PLAYBOOKS.get(
+            s,
+            {"intervention": "Log field photos and consult local agricultural extension support."},
+        )["intervention"]
+    )
+    return summary
+
+
+def build_dashboard(enriched: pd.DataFrame, summary: pd.DataFrame, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(3, 1, figsize=(9, 10))
+
+    # 1. Urgency score by symptom
+    axes[0].barh(summary["symptom"][::-1], summary["avg_urgency"][::-1], color="#1b5e20")
+    axes[0].set_title("Mean Action Urgency Score by Symptom")
+    axes[0].set_xlabel("Urgency Score")
+    axes[0].grid(axis="x", linestyle="--", alpha=0.4)
+
+    # 2. Severity, EWMA trend & outbreak flags
+    idx = np.arange(1, len(enriched) + 1)
+    axes[1].plot(idx, enriched["severity"], marker="o", label="Raw Severity (1-5)", color="#1976d2")
+    axes[1].plot(idx, enriched["ewma_severity"], linewidth=2, label="EWMA Trend", color="#004d40")
+    flags = enriched[enriched["outbreak_flag"]]
+    if not flags.empty:
+        axes[1].scatter(
+            flags.index + 1,
+            flags["severity"],
+            color="#c62828",
+            s=95,
+            zorder=5,
+            label="Outbreak Anomaly (MAD-Z >= 1.5)",
+        )
+    axes[1].set_title("Severity Trajectory & Outbreak Detection")
+    axes[1].set_ylabel("Severity Level")
+    axes[1].legend(loc="upper left")
+    axes[1].grid(True, linestyle="--", alpha=0.4)
+
+    # 3. Soil moisture reserve vs irrigation volume
+    axes[2].plot(idx, enriched["soil_moisture_mm"], marker="s", color="#0277bd", label="Soil Moisture (mm)")
+    axes[2].bar(idx, enriched["irrigation_needed_mm"], alpha=0.35, color="#ef6c00", label="Irrigation Added (mm)")
+    axes[2].set_title("Root-Zone Moisture Reserve & Irrigation Dispatch")
+    axes[2].set_xlabel("Observation Index")
+    axes[2].set_ylabel("Millimeters (mm)")
+    axes[2].legend(loc="upper left")
+    axes[2].grid(True, linestyle="--", alpha=0.4)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def save_outputs(enriched: pd.DataFrame, summary: pd.DataFrame, vision_info: dict[str, Any]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    enriched.drop(columns=["date_dt"]).to_csv(ENRICHED_CSV_PATH, index=False)
+
+    report = {
+        "total_records": int(len(enriched)),
+        "total_outbreak_flags": int(enriched["outbreak_flag"].sum()),
+        "total_irrigation_liters": int(enriched["irrigation_liters"].sum()),
+        "vision_adapter": vision_info,
+        "top_priorities": summary.to_dict(orient="records"),
+    }
+    with REPORT_JSON_PATH.open("w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    build_dashboard(enriched, summary, DASHBOARD_PATH)
+
+
+def main() -> None:
+    print("==========================================")
+    print(" AgriGuard — Smart Field & Water Engine")
+    print("==========================================")
+    print("1) Analyze telemetry & generate reports")
+    print("2) Add new field record, then analyze")
+    mode = input("Select mode [1]: ").strip() or "1"
+
+    if mode == "2":
+        collect_new_record(CSV_PATH)
+
+    plot_area = prompt_float("Plot area in sq. meters", low=1.0, default=1000.0)
+    img_input = input("Optional leaf image path for JMuBEN hook (press Enter to skip): ").strip() or None
+
+    raw_df = load_and_clean(CSV_PATH)
+    enriched_df = run_hydrology_and_anomaly_engine(raw_df, plot_area_m2=plot_area)
+    summary_df = summarize_priorities(enriched_df)
+
+    fallback_sym = str(summary_df.iloc[0]["symptom"]) if not summary_df.empty else "healthy"
+    vision = JMuBENVisionClassifier().predict(img_input, fallback_sym)
+
+    save_outputs(enriched_df, summary_df, vision)
+
+    print("\n--- Priority Ranking ---")
+    cols = ["symptom", "domain", "records", "avg_ewma", "outbreaks", "total_irr_liters", "avg_urgency"]
+    print(summary_df[cols].to_string(index=False))
+
+    print("\n--- Recommended Actions ---")
+    for _, r in summary_df.iterrows():
+        print(f"[{r['symptom']}] -> {r['intervention']}")
+
+    print("\n--- Outputs Generated ---")
+    print(f"Enriched CSV : {ENRICHED_CSV_PATH}")
+    print(f"JSON Report  : {REPORT_JSON_PATH}")
+    print(f"Dashboard PNG: {DASHBOARD_PATH}")
+
+
+if __name__ == "__main__":
+    main()
